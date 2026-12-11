@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>손동작 트리 리모컨</title>
+<style>
+  body { font-family: sans-serif; text-align: center; margin: 12px; }
+  button, input { font-size: 18px; margin: 4px; }
+  input { width: 90%; max-width: 560px; }
+  #status { font-size: 16px; margin: 8px; }
+  #label { font-size: 20px; margin: 6px; }
+  #big { font-size: 48px; margin: 10px; min-height: 60px; }
+  .ok { color: green; font-weight: bold; }
+  .bad { color: crimson; font-weight: bold; }
+  #log { text-align: left; max-width: 560px; height: 160px; margin: 10px auto; padding: 6px;
+         overflow-y: auto; background: #f4f4f4; font-family: monospace; font-size: 13px; white-space: pre-wrap; }
+</style>
+</head>
+<body>
+<h2>손동작 트리 리모컨</h2>
+<input id="modelUrl" placeholder="Teachable Machine 모델 링크 (https://teachablemachine.withgoogle.com/models/.../)">
+<br>
+<button id="btnModel">1. 모델·카메라 시작</button>
+<button id="btnSerial">2. 아두이노 연결</button>
+<br>
+<button id="btnTestO">테스트: O 보내기</button>
+<button id="btnTestX">테스트: X 보내기</button>
+<div id="status"></div>
+<div id="webcam"></div>
+<div id="label">준비 중</div>
+<div id="big"></div>
+<div id="log"></div>
+
+<!-- 라이브러리는 꼭 https 주소로 (GitHub Pages는 https라서 http 주소는 막혀요) -->
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@1.3.1/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@teachablemachine/image@0.8/dist/teachablemachine-image.min.js"></script>
+<script>
+// ===== ★ 바꿔도 되는 값 =====
+const CODE = { "손바닥": "O", "주먹": "X" };  // ★ 클래스 이름 → 아두이노로 보낼 글자
+const MIN_PROB = 0.9;   // ★ 이 확률 이상일 때만 믿기
+const HOLD = 10;        // ★ 같은 손동작이 이만큼 연속으로 보여야 보내기 (약 0.3초)
+const BAUD = 9600;      // 아두이노 Serial.begin(9600)과 같게
+// ============================
+
+let model = null, webcam = null, port = null, writer = null;
+let modelReady = false, serialReady = false;
+let lastName = "", sameCount = 0;
+let lastDecided = "";   // 마지막으로 확정된 손동작 글자
+let lastSent = "";      // 마지막으로 아두이노에 보낸 글자
+
+const $ = (id) => document.getElementById(id);
+
+// 화면 아래 기록 칸에 한 줄 쓰기 (최신이 위)
+function log(msg) {
+  const time = new Date().toLocaleTimeString();
+  $("log").textContent = "[" + time + "] " + msg + "\n" + $("log").textContent;
+}
+
+// 연결 상태 표시
+function showStatus() {
+  $("status").innerHTML =
+    "모델: " + (modelReady ? "<span class='ok'>준비됨</span>" : "<span class='bad'>아직</span>") +
+    " &nbsp;|&nbsp; 아두이노: " + (serialReady ? "<span class='ok'>연결됨</span>" : "<span class='bad'>아직</span>") +
+    " &nbsp;|&nbsp; 보낸 글자: <b>" + (lastSent || "-") + "</b>";
+}
+
+// 오류가 나면 기록 칸에 보이게 (F12를 안 열어도 원인을 볼 수 있음)
+window.addEventListener("error", (e) => log("오류: " + e.message));
+window.addEventListener("unhandledrejection", (e) =>
+  log("오류: " + (e.reason && e.reason.message ? e.reason.message : e.reason)));
+
+// 페이지가 열리면 먼저 점검
+function startCheck() {
+  log("페이지 주소: " + location.href);
+  if (!window.isSecureContext) log("주의: https 주소나 내 컴퓨터 파일로 열어야 카메라와 시리얼이 돼요.");
+  if (!("serial" in navigator)) log("주의: 이 브라우저는 웹 시리얼이 없어요. PC용 Chrome 또는 Edge로 여세요.");
+  if (typeof tmImage === "undefined") log("주의: Teachable Machine 라이브러리를 못 불러왔어요. 인터넷 연결을 확인하세요.");
+
+  // 모델 링크 채우기: 주소 뒤 ?model=링크 > 지난번에 쓴 링크
+  let saved = "";
+  try { saved = localStorage.getItem("modelUrl") || ""; } catch (e) {}
+  const fromQuery = new URLSearchParams(location.search).get("model");
+  $("modelUrl").value = fromQuery || saved;
+  showStatus();
+}
+startCheck();
+
+// 1. 모델과 웹캠 시작
+$("btnModel").onclick = async () => {
+  if (modelReady) { log("이미 시작했어요."); return; }
+  let url = $("modelUrl").value.trim();
+  if (!url) { log("모델 링크를 먼저 붙여넣으세요."); return; }
+  if (url.startsWith("http://")) url = "https://" + url.slice(7);  // https 페이지에서는 http가 막힘
+  if (!url.endsWith("/")) url += "/";
+
+  try {
+    log("모델 불러오는 중: " + url);
+    model = await tmImage.load(url + "model.json", url + "metadata.json");
+  } catch (e) {
+    log("모델을 못 불러왔어요. 링크를 확인하세요. (" + e.message + ")");
+    return;
+  }
+  const labels = model.getClassLabels();
+  log("모델 클래스: " + labels.join(", "));
+  for (const name in CODE) {
+    if (!labels.includes(name)) log("주의: 모델에 '" + name + "' 클래스가 없어요. 띄어쓰기까지 똑같이 맞추세요.");
+  }
+  try { localStorage.setItem("modelUrl", $("modelUrl").value.trim()); } catch (e) {}
+
+  try {
+    webcam = new tmImage.Webcam(240, 240, true);   // 크기, 좌우 반전
+    await webcam.setup();
+    await webcam.play();
+    $("webcam").appendChild(webcam.canvas);
+  } catch (e) {
+    log("카메라를 못 켰어요. 주소창 왼쪽 자물쇠에서 카메라를 '허용'으로 바꾸세요. (" + e.message + ")");
+    return;
+  }
+  modelReady = true;
+  showStatus();
+  log("모델·카메라 준비 완료");
+  window.requestAnimationFrame(loop);
+};
+
+// 화면을 계속 보다가, 손동작이 바뀌어 한동안 그대로이면 글자를 보냄
+async function loop() {
+  try {
+    webcam.update();
+    const result = await model.predict(webcam.canvas);
+    let top = result[0];
+    for (const r of result) if (r.probability > top.probability) top = r;
+    $("label").textContent = top.className + " " + Math.round(top.probability * 100) + "%";
+
+    // 같은 손동작이 연속으로 몇 번 보였는지 세기
+    if (top.className === lastName && top.probability >= MIN_PROB) {
+      sameCount++;
+    } else {
+      sameCount = 0;
+    }
+    lastName = top.className;
+
+    const code = CODE[top.className];
+    if (code && sameCount >= HOLD && code !== lastDecided) {
+      lastDecided = code;
+      $("big").textContent = (code === "O") ? "트리 켜기!" : "트리 끄기";
+      if (serialReady) {
+        await send(code);
+      } else {
+        log("'" + top.className + "' 인식 (아두이노 연결 전이라 보내지 않음)");
+      }
+    }
+  } catch (e) {
+    log("인식 중 오류: " + e.message);
+  }
+  window.requestAnimationFrame(loop);
+}
+
+// 2. 아두이노 연결 (PC용 Chrome, Edge 에서만 됨)
+$("btnSerial").onclick = async () => {
+  if (!("serial" in navigator)) { log("웹 시리얼을 못 써요. PC용 Chrome 또는 Edge로 여세요."); return; }
+  if (serialReady) { log("이미 연결됐어요."); return; }
+  try {
+    port = await navigator.serial.requestPort();
+    await port.open({ baudRate: BAUD });
+  } catch (e) {
+    log("연결 실패: " + e.message + " (아두이노 IDE 시리얼 모니터가 열려 있으면 닫고 다시 하세요)");
+    return;
+  }
+  writer = port.writable.getWriter();
+  log("포트 열림. 아두이노 준비 기다리는 중 (2초)...");
+  await new Promise((r) => setTimeout(r, 2000));
+  serialReady = true;
+  lastDecided = "";        // 연결 직후 지금 손동작을 다시 보내도록
+  showStatus();
+  log("아두이노 연결 완료");
+  readLoop();
+};
+
+// 아두이노가 Serial.println으로 보낸 글(예: 트리 켜짐)을 기록 칸에 보여 줌
+async function readLoop() {
+  const decoder = new TextDecoder();
+  let buf = "";
+  try {
+    const reader = port.readable.getReader();
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += decoder.decode(value, { stream: true });
+      let i;
+      while ((i = buf.indexOf("\n")) >= 0) {
+        const line = buf.slice(0, i).trim();
+        buf = buf.slice(i + 1);
+        if (line) log("아두이노: " + line);
+      }
+    }
+  } catch (e) {
+    log("아두이노 읽기 멈춤: " + e.message);
+  }
+}
+
+// 글자 한 개 보내기
+async function send(ch) {
+  if (!serialReady) { log("아두이노를 먼저 연결하세요."); return; }
+  try {
+    await writer.write(new TextEncoder().encode(ch));
+    lastSent = ch;
+    showStatus();
+    log("보냄: " + ch);
+  } catch (e) {
+    log("보내기 실패: " + e.message);
+  }
+}
+
+// 테스트 버튼: AI 없이 아두이노만 확인
+$("btnTestO").onclick = () => send("O");
+$("btnTestX").onclick = () => send("X");
+
+// USB가 빠지면 상태를 바꿈
+if ("serial" in navigator) {
+  navigator.serial.addEventListener("disconnect", () => {
+    serialReady = false;
+    writer = null;
+    port = null;
+    showStatus();
+    log("아두이노 연결이 끊겼어요. USB를 확인하고 다시 연결하세요.");
+  });
+}
+</script>
+</body>
+</html>
